@@ -12,6 +12,7 @@ import { retainLocalHostLastConnectedAt } from "../../domain/sync";
 import { sanitizeGroupConfig } from "../../domain/groupConfig";
 import { normalizeKnownHosts } from "../../domain/knownHosts";
 import { normalizeNoteGroups, normalizeVaultNotes } from "../../domain/notes";
+import { getConnectionLogMediaIds } from "../../domain/remoteDesktopRecording";
 import {
   applyPluginImporterDestination,
   mergePluginImporterDrafts,
@@ -53,8 +54,11 @@ import {
   STORAGE_KEY_SNIPPET_PACKAGES,
   STORAGE_KEY_SNIPPETS,
   STORAGE_KEY_TERM_SETTINGS,
+  STORAGE_KEY_REMOTE_DESKTOP_RECORDING_MAX_MB,
+  STORAGE_KEY_REMOTE_DESKTOP_RECORDING_RETENTION_DAYS,
 } from "../../infrastructure/config/storageKeys";
 import { localStorageAdapter, LOCAL_STORAGE_ADAPTER_CHANGED_EVENT } from "../../infrastructure/persistence/localStorageAdapter";
+import { netcattyBridge } from "../../infrastructure/services/netcattyBridge";
 import {
   mergeGlobalHistoryOnAppend,
   removeGlobalHistoryEntry,
@@ -317,6 +321,7 @@ export const useVaultState = (options?: UseVaultStateOptions) => {
   const [noteGroups, setNoteGroups] = useState<string[]>([]);
   const [knownHosts, setKnownHosts] = useState<KnownHost[]>([]);
   const [shellHistory, setShellHistory] = useState<ShellHistoryEntry[]>([]);
+  const shellHistoryGenerationRef = useRef(0);
   const [connectionLogs, setConnectionLogs] = useState<ConnectionLog[]>([]);
   const [managedSources, setManagedSources] = useState<ManagedSource[]>([]);
   const [groupConfigs, setGroupConfigs] = useState<GroupConfig[]>([]);
@@ -628,6 +633,29 @@ export const useVaultState = (options?: UseVaultStateOptions) => {
         connectionLogPendingRef.current.set(log.id, { generation, log: null });
       }
     }
+    const remainingRecordingIds = new Set<string>();
+    for (const log of next) {
+      for (const mediaId of getConnectionLogMediaIds(log)) {
+        remainingRecordingIds.add(mediaId);
+      }
+    }
+    const removedRecordingIds: string[] = [];
+    for (const log of prev) {
+      if (!nextIds.has(log.id)) {
+        for (const mediaId of getConnectionLogMediaIds(log)) {
+          if (!remainingRecordingIds.has(mediaId)) {
+            removedRecordingIds.push(mediaId);
+          }
+        }
+      }
+    }
+    if (removedRecordingIds.length > 0) {
+      void netcattyBridge
+        .get()
+        ?.remoteDesktopRecordings
+        ?.deleteMany?.({ recordingIds: removedRecordingIds })
+        ?.catch(() => {});
+    }
     connectionLogsRef.current = next;
     setConnectionLogs(next);
     return enqueueTerminalDataTask(() => withVaultImportLock("connection-logs", async () => {
@@ -775,6 +803,13 @@ export const useVaultState = (options?: UseVaultStateOptions) => {
       return normalizeVaultOrder(decrypted.map((host) => sanitizeHost(host)));
     }
   }, [waitForPendingVaultWrites]);
+
+  // Host-owned action guards need the synchronous mutation snapshot, including
+  // edits that React has not published yet. This accessor never crosses RPC.
+  const readCurrentHostActionState = useCallback(() => ({
+    hosts: hostsRef.current, groupConfigs: groupConfigsRef.current, snippets: snippetsRef.current,
+    managedSources: managedSourcesRef.current,
+  }), []);
 
   const updateKeys = useCallback((data: SSHKey[]) => {
     const cleaned = normalizeVaultOrder(data);
@@ -1248,6 +1283,7 @@ export const useVaultState = (options?: UseVaultStateOptions) => {
     updateGroupConfigs?: (current: GroupConfig[]) => GroupConfig[],
     expectedHosts?: Host[],
     lock?: VaultLockHandle | null,
+    assertAuthorized?: () => void | Promise<void>,
   ): Promise<
     | {
       status: "persisted";
@@ -1322,6 +1358,10 @@ export const useVaultState = (options?: UseVaultStateOptions) => {
         encryptHosts(cleanedHosts),
         encryptGroupConfigs(nextGroupConfigs),
       ]);
+      // Optional plugin draft guard: runtime/source/revoke/lock authority must
+      // still hold after encryption, immediately before the existing atomic
+      // persistence boundary. Ordinary imports retain their existing behavior.
+      if (assertAuthorized) await assertAuthorized();
       if (
         version !== hostsWriteVersion.current
         || groupConfigsVersion !== groupConfigsWriteVersion.current
@@ -1433,19 +1473,25 @@ export const useVaultState = (options?: UseVaultStateOptions) => {
 
   const addShellHistoryEntry = useCallback(
     (entry: Omit<ShellHistoryEntry, "id" | "timestamp">) => {
-      setShellHistory((prev) => {
-        const updated = mergeGlobalHistoryOnAppend(prev, entry);
-        if (updated === prev) return prev;
-        // Persist immediately so crash between commit and layout effect cannot drop history.
-        // Store republish is also done in useLayoutEffect for load/storage-event paths.
-        localStorageAdapter.write(STORAGE_KEY_SHELL_HISTORY, updated);
-        return updated;
-      });
+      const generation = shellHistoryGenerationRef.current;
+      // Yield the input turn before history rendering and synchronous storage work.
+      // Persist in the next task to keep the crash-loss window small.
+      setTimeout(() => {
+        if (generation !== shellHistoryGenerationRef.current) return;
+        setShellHistory((prev) => {
+          if (generation !== shellHistoryGenerationRef.current) return prev;
+          const updated = mergeGlobalHistoryOnAppend(prev, entry);
+          if (updated === prev) return prev;
+          localStorageAdapter.write(STORAGE_KEY_SHELL_HISTORY, updated);
+          return updated;
+        });
+      }, 0);
     },
     [],
   );
 
   const clearShellHistory = useCallback(() => {
+    shellHistoryGenerationRef.current += 1;
     setShellHistory([]);
     localStorageAdapter.write(STORAGE_KEY_SHELL_HISTORY, []);
     publishShellHistorySnapshot([]);
@@ -1541,6 +1587,41 @@ export const useVaultState = (options?: UseVaultStateOptions) => {
     publishConnectionLogsSnapshot({ connectionLogs });
   }, [connectionLogs]);
 
+  // One-time startup GC to sweep orphaned / expired / over-quota remote desktop recordings
+  // while preserving all bookmarked/saved connection log recordings.
+  // CRITICAL: Must wait for `isInitialized` so `connectionLogsRef.current` has been hydrated
+  // from storage; running before boot hydration would pass `referencedIds: []` and wipe files!
+  const hasRunRecordingStartupGcRef = useRef(false);
+  useEffect(() => {
+    if (!isInitialized || !syncConnectionLogTerminalData || hasRunRecordingStartupGcRef.current) return;
+    hasRunRecordingStartupGcRef.current = true;
+    const bridge = netcattyBridge.get();
+    if (!bridge?.remoteDesktopRecordings?.runGc) return;
+    const logs = connectionLogsRef.current;
+    const referencedSet = new Set<string>();
+    const protectedSet = new Set<string>();
+    for (const log of logs) {
+      for (const mediaId of getConnectionLogMediaIds(log)) {
+        referencedSet.add(mediaId);
+        if (log.saved) protectedSet.add(mediaId);
+      }
+    }
+    const referencedIds = Array.from(referencedSet);
+    const protectedIds = Array.from(protectedSet);
+    const storedMaxMb = localStorageAdapter.readNumber(STORAGE_KEY_REMOTE_DESKTOP_RECORDING_MAX_MB);
+    const maxMb = storedMaxMb != null && storedMaxMb >= 64 ? storedMaxMb : 1024;
+    const storedRetention = localStorageAdapter.readNumber(STORAGE_KEY_REMOTE_DESKTOP_RECORDING_RETENTION_DAYS);
+    const retentionDays = storedRetention != null && storedRetention >= 0 ? storedRetention : 30;
+    void bridge.remoteDesktopRecordings
+      .runGc({
+        maxBytes: maxMb * 1024 * 1024,
+        retentionDays,
+        referencedIds,
+        protectedIds,
+      })
+      .catch(() => {});
+  }, [isInitialized, syncConnectionLogTerminalData]);
+
   useLayoutEffect(() => {
     registerConnectionLogsActions({
       updateConnectionLog,
@@ -1570,6 +1651,7 @@ export const useVaultState = (options?: UseVaultStateOptions) => {
       group: "",
       tags: [],
       protocol: "ssh",
+      sshInputCompatibility: false,
       order: getNextVaultOrder(hosts),
     };
 
@@ -2519,6 +2601,7 @@ export const useVaultState = (options?: UseVaultStateOptions) => {
     groupConfigs,
     updateHosts,
     readPersistedHosts,
+    readCurrentHostActionState,
     updateKeys,
     importOrReuseKey,
     updateIdentities,

@@ -249,6 +249,51 @@ function chatSession(messageIds: string[], updatedAt = NOW): NonNullable<SyncPay
   };
 }
 
+for (const overrideShrink of [false, true]) {
+  test(`post-merge chat shrink is ${overrideShrink ? 'allowed with override' : 'blocked'}`, async () => {
+    const encryption = installEncryptionDouble();
+    try {
+      const chats = Array.from({ length: 46 }, (_, index) => ({ ...chatSession(['message']), id: `chat-${index}` }));
+      const local = { ...payload('base'), aiSessions: chats };
+      const state = createConvergentSyncStateFromPayload(local, 'seed', NOW);
+      const github = adapter(encryption.register(withConvergentSyncEnvelope(state, { syncedAt: NOW, aiSessions: chats.slice(0, 7) })));
+      const baseline: ConvergentProviderBaselineV2 = {
+        schemaVersion: 2, provider: 'github', remoteVersion: 1, remoteUpdatedAt: NOW,
+        remoteDeviceId: 'remote', materializedPayload: local, state,
+      };
+      const baselines = { github: baseline };
+      const subject = manager(state, { github }, baselines);
+      const savedBaselines: ConvergentProviderBaselineV2[] = [];
+      const saveBaseline = subject.saveConvergentProviderBaseline;
+      subject.saveConvergentProviderBaseline = async (saved) => {
+        savedBaselines.push(saved);
+        await saveBaseline(saved);
+      };
+      let applied = false;
+      const results = await syncConvergentProvidersUnlockedImpl.call(subject, local, {
+        overrideShrink, now: () => NOW + 10, jitter: async () => {},
+        applyPayload: async (_incoming, commit) => { applied = true; await commit(); },
+      });
+      const result = results.get('github');
+      if (overrideShrink) {
+        assert.equal(result?.success, true);
+        assert.equal(applied, true);
+        assert.ok(subject.events.some((event) => (event as { type: string }).type === 'SYNC_FORCED'));
+      } else {
+        assert.equal(result?.success, false);
+        assert.equal(result?.shrinkBlocked, true);
+        assert.equal(result?.finding?.entityType, 'aiSessions');
+        assert.equal(result?.finding?.reason, 'large-shrink');
+        assert.equal(subject.state.syncState, 'BLOCKED');
+        assert.equal(github.uploads, 0);
+        assert.equal(applied, false);
+        assert.deepEqual(savedBaselines, []);
+        assert.equal(baselines.github, baseline);
+      }
+    } finally { encryption.restore(); }
+  });
+}
+
 test('chat-only convergent changes merge both transcripts, apply them, and remain idle afterwards', async () => {
   const encryption = installEncryptionDouble();
   try {
@@ -1566,6 +1611,142 @@ test('all five provider adapters converge independent field edits into one repli
     assert.equal(host?.port, 2200);
     assert.deepEqual(host?.tags, ['s3-tag']);
   } finally {
+    encryption.restore();
+  }
+});
+
+test('targetProviders narrows convergent sync to the selected provider while staying on the v2 writer', async () => {
+  const encryption = installEncryptionDouble();
+  try {
+    const basePayload = payload('base');
+    const editedPayload = payload('local-edit');
+    const base = createConvergentSyncStateFromPayload(basePayload, 'seed', NOW);
+
+    const initialGithubRemote = encryption.register(withConvergentSyncEnvelope(base, { syncedAt: NOW }), 1, 'seed');
+    const initialWebdavRemote = encryption.register(withConvergentSyncEnvelope(base, { syncedAt: NOW }), 1, 'seed');
+    const github = adapter(initialGithubRemote);
+    const webdav = adapter(initialWebdavRemote);
+    let webdavDownloads = 0;
+    const originalWebdavDownload = webdav.download;
+    webdav.download = async (opts) => {
+      webdavDownloads += 1;
+      return originalWebdavDownload(opts);
+    };
+    const subject = manager(base, { github, webdav });
+
+    const narrowedResults = await syncConvergentProvidersUnlockedImpl.call(
+      subject,
+      editedPayload,
+      {
+        targetProviders: ['github'],
+        jitter: async () => {},
+        now: () => NOW + 10,
+        applyPayload: applyAndCommit,
+      },
+    );
+
+    assert.equal(narrowedResults.size, 1);
+    assert.equal(narrowedResults.get('github')?.success, true);
+    assert.equal(narrowedResults.has('webdav'), false);
+    assert.ok(github.uploads >= 1, 'targeted provider should upload the local edit');
+    assert.equal(webdav.uploads, 0, 'untargeted provider must not upload');
+    assert.equal(webdavDownloads, 0, 'untargeted provider must not be downloaded');
+    assert.equal(webdav.remote, initialWebdavRemote);
+    assert.equal(github.remote?.meta.syncSchemaVersion, 2);
+    const uploaded = await EncryptionService.decryptPayload(github.remote!, 'pw');
+    const uploadedState = validateConvergentSyncPayload(github.remote!.meta, uploaded);
+    assert.ok(uploadedState, 'narrowed sync must stay on the convergent v2 envelope');
+    assert.equal(
+      materializeSyncPayloadFromConvergentState(uploadedState, { syncedAt: NOW }).hosts[0]?.label,
+      'local-edit',
+    );
+
+    // Confirm omitting targetProviders still fans out to all connected providers.
+    const fanOutGithub = adapter(encryption.register(withConvergentSyncEnvelope(base, { syncedAt: NOW }), 1, 'seed'));
+    const fanOutWebdav = adapter(encryption.register(withConvergentSyncEnvelope(base, { syncedAt: NOW }), 1, 'seed'));
+    const fanOutSubject = manager(base, { github: fanOutGithub, webdav: fanOutWebdav });
+
+    const fanOutResults = await syncConvergentProvidersUnlockedImpl.call(
+      fanOutSubject,
+      editedPayload,
+      {
+        jitter: async () => {},
+        now: () => NOW + 10,
+        applyPayload: applyAndCommit,
+      },
+    );
+
+    assert.equal(fanOutResults.size, 2);
+    assert.equal(fanOutResults.get('github')?.success, true);
+    assert.equal(fanOutResults.get('webdav')?.success, true);
+    assert.ok(fanOutGithub.uploads >= 1);
+    assert.ok(fanOutWebdav.uploads >= 1);
+  } finally {
+    encryption.restore();
+  }
+});
+
+test('syncAllProvidersConvergentlyImpl scopes both success and lock-error paths to targetProviders', async () => {
+  const encryption = installEncryptionDouble();
+  const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  try {
+    let lockAvailable = true;
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        locks: {
+          request: async (
+            _name: string,
+            _options: unknown,
+            callback: (lock: object | null) => unknown,
+          ) => callback(lockAvailable ? {} : null),
+        },
+      },
+    });
+
+    const basePayload = payload('base');
+    const editedPayload = payload('local-edit');
+    const base = createConvergentSyncStateFromPayload(basePayload, 'seed', NOW);
+
+    const github = adapter(encryption.register(withConvergentSyncEnvelope(base, { syncedAt: NOW }), 1, 'seed'));
+    const webdav = adapter(encryption.register(withConvergentSyncEnvelope(base, { syncedAt: NOW }), 1, 'seed'));
+    const subject = manager(base, { github, webdav });
+
+    const okResults = await syncAllProvidersConvergentlyImpl.call(subject, editedPayload, {
+      targetProviders: ['github'],
+      applyPayload: applyAndCommit,
+    });
+
+    assert.equal(okResults.size, 1);
+    assert.equal(okResults.get('github')?.success, true);
+    assert.equal(okResults.has('webdav'), false);
+    assert.ok(github.uploads >= 1);
+    assert.equal(webdav.uploads, 0);
+    assert.equal(github.remote?.meta.syncSchemaVersion, 2);
+
+    lockAvailable = false;
+    const lockedGithub = adapter(encryption.register(withConvergentSyncEnvelope(base, { syncedAt: NOW }), 1, 'seed'));
+    const lockedWebdav = adapter(encryption.register(withConvergentSyncEnvelope(base, { syncedAt: NOW }), 1, 'seed'));
+    const lockedSubject = manager(base, { github: lockedGithub, webdav: lockedWebdav });
+
+    const lockResults = await syncAllProvidersConvergentlyImpl.call(lockedSubject, editedPayload, {
+      targetProviders: ['github'],
+      applyPayload: applyAndCommit,
+    });
+
+    assert.equal(lockResults.size, 1);
+    assert.equal(lockResults.get('github')?.success, false);
+    assert.match(lockResults.get('github')?.error ?? '', /already running/i);
+    assert.equal(lockResults.has('webdav'), false);
+    assert.equal(lockedSubject.state.providers.github.status, 'error');
+    assert.equal(lockedSubject.state.providers.webdav.status, 'connected');
+    assert.equal(
+      lockedSubject.events.some((event) => (event as { provider?: CloudProvider }).provider === 'webdav'),
+      false,
+    );
+  } finally {
+    if (originalNavigator) Object.defineProperty(globalThis, 'navigator', originalNavigator);
+    else Reflect.deleteProperty(globalThis, 'navigator');
     encryption.restore();
   }
 });

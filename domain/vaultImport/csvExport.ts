@@ -37,7 +37,7 @@ export const getVaultCsvTemplate = (
   opts: VaultCsvTemplateOptions = {},
 ): string => {
   const includeExampleRows = opts.includeExampleRows !== false;
-  const header = ["Groups", "Label", "Tags", "Notes", "Hostname/IP", "Protocol", "Port", "Username", "Password", "KeyPath", "Passphrase", "Proxy", "ProxyJump", "LocalShell"];
+  const header = ["Groups", "Label", "Tags", "Notes", "Hostname/IP", "Protocol", "Port", "Username", "Password", "KeyPath", "Passphrase", "Proxy", "ProxyJump", "LocalShell", "SshInputCompatibility"];
   const rows: string[][] = [header];
   if (includeExampleRows) {
     rows.push(["Project/Dev", "Web Server (dev)", "dev,web", "Dev web tier", "192.168.1.10", "ssh", "22", "root", "", "~/.ssh/id_ed25519", "", "socks5://127.0.0.1:1080"]);
@@ -115,7 +115,7 @@ const formatCsvProxyJump = (host: Host, allHosts: readonly Host[]): string => {
 };
 
 const exportHostsToCsv = (hosts: Host[], options: VaultCsvExportOptions) => {
-  const header = ["Groups", "Label", "Tags", "Notes", "Hostname/IP", "Protocol", "Port", "Username", "Password", "KeyPath", "Passphrase", "Proxy", "ProxyJump", "LocalShell"];
+  const header = ["Groups", "Label", "Tags", "Notes", "Hostname/IP", "Protocol", "Port", "Username", "Password", "KeyPath", "Passphrase", "Proxy", "ProxyJump", "LocalShell", "SshInputCompatibility"];
   const rows: string[][] = [header];
   let unreadableProxyCredentialCount = 0;
 
@@ -158,14 +158,24 @@ const exportHostsToCsv = (hosts: Host[], options: VaultCsvExportOptions) => {
     globalProxyProfileId: "",
   };
   for (const host of exportableHosts) {
-    // For telnet hosts, use telnet-specific port and username
+    // Resolve protocol-specific default port and username
     const isTelnet = host.protocol === "telnet";
+    const isRdp = host.protocol === "rdp";
+    const isVnc = host.protocol === "vnc";
     const effectivePort = isTelnet
       ? (host.telnetPort ?? host.port ?? 23)
-      : (host.port ?? 22);
+      : isRdp
+        ? (host.rdpConfig?.port ?? host.port ?? 3389)
+        : isVnc
+          ? (host.vncConfig?.port ?? host.port ?? 5900)
+          : (host.port ?? 22);
+    const rdpDomain = isRdp ? host.rdpConfig?.domain?.trim() : undefined;
+    const rawRdpUsername = host.username ?? "";
     const effectiveUsername = isTelnet
       ? (host.telnetUsername ?? host.username ?? "")
-      : (host.username ?? "");
+      : isRdp && rdpDomain && rawRdpUsername && !rawRdpUsername.includes("\\")
+        ? `${rdpDomain}\\${rawRdpUsername}`
+        : rawRdpUsername;
     const keyPath = resolveVaultCsvHostKeyPath(host, options);
     const passphrase = keyPath
       ? (
@@ -217,6 +227,7 @@ const exportHostsToCsv = (hosts: Host[], options: VaultCsvExportOptions) => {
       encodeCsvProxy(proxyValue),
       encodeCsvProxyJump(proxyJumpValue),
       localShellSpec ? encodeCsvLocalShell(localShellSpec) : "",
+      host.protocol === undefined || host.protocol === "ssh" ? String(host.sshInputCompatibility ?? true) : "",
     ]);
   }
 

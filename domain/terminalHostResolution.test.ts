@@ -255,6 +255,63 @@ test("resolveTerminalSessionHost preserves the session local-shell snapshot over
   assert.equal(resolved.localStartDir, "C:/project");
 });
 
+test("resolveTerminalSessionHost keeps startupCommand only when the saved local host matches the session launch target", () => {
+  const savedLocalHost: Host = {
+    id: "target",
+    label: "Project Shell",
+    hostname: "localhost",
+    username: "",
+    protocol: "local",
+    tags: ["local"],
+    os: "macos",
+    localShell: "/bin/zsh",
+    localShellArgs: ["-l"],
+    localStartDir: "/workspace/app",
+    startupCommand: "npm run dev",
+    startupCommandRunMode: "lineDelay",
+  };
+  const sessionSnapshot: TerminalSession = {
+    ...baseSession,
+    hostname: "localhost",
+    username: "local",
+    port: undefined,
+    protocol: "local",
+    localShell: "/bin/zsh",
+    localShellArgs: ["-l"],
+    localStartDir: "/workspace/app",
+  };
+
+  const matching = resolveTerminalSessionHost({
+    session: sessionSnapshot,
+    hosts: [savedLocalHost],
+    groupConfigs: [],
+    proxyProfiles,
+    localOs: "macos",
+  });
+  assert.equal(matching.startupCommand, "npm run dev");
+  assert.equal(matching.startupCommandRunMode, "lineDelay");
+
+  const mismatches: Array<[string, Partial<Host>]> = [
+    ["localShell", { localShell: "/bin/bash" }],
+    ["localShellArgs", { localShellArgs: ["--norc"] }],
+    ["localStartDir", { localStartDir: "/workspace/other" }],
+    ["protocol", { protocol: "ssh", hostname: "prod.example.com", username: "ops" }],
+  ];
+  for (const [label, patch] of mismatches) {
+    const resolved = resolveTerminalSessionHost({
+      session: sessionSnapshot,
+      hosts: [{ ...savedLocalHost, ...patch }],
+      groupConfigs: [],
+      proxyProfiles,
+      localOs: "macos",
+    });
+    assert.equal(resolved.localShell, "/bin/zsh", label);
+    assert.equal(resolved.localStartDir, "/workspace/app", label);
+    assert.equal(resolved.startupCommand, undefined, `${label} should drop edited host startupCommand`);
+    assert.equal(resolved.startupCommandRunMode, undefined, `${label} should drop edited host startupCommandRunMode`);
+  }
+});
+
 test("resolveTerminalSessionHost falls back to the saved local shell when the session has no snapshot", () => {
   const host: Host = {
     id: "target",
@@ -674,4 +731,17 @@ test("resolveTerminalChainHosts skips non-SSH jump candidates", () => {
   });
 
   assert.deepEqual(resolved.map((host) => host.id), ["jump-ssh", "jump-mosh"]);
+});
+
+
+test("input compatibility belongs to the terminal endpoint, independently of SSH jump hops", () => {
+  const target: Host = { id: "target", label: "Target", hostname: "target.example.test", username: "alice",
+    protocol: "ssh", tags: [], os: "linux", sshInputCompatibility: false, hostChain: { hostIds: ["bastion"] } };
+  const bastion: Host = { ...target, id: "bastion", hostChain: undefined, sshInputCompatibility: true };
+  const resolve = (hostId: string) => resolveTerminalSessionHost({
+    session: { ...baseSession, hostId }, hosts: [target, bastion], groupConfigs: [], proxyProfiles: [], localOs: "linux",
+  });
+  assert.equal(resolve("target").sshInputCompatibility, false);
+  assert.equal(resolve("bastion").sshInputCompatibility, true);
+  assert.equal(resolveTerminalChainHosts({ host: target, hosts: [target, bastion], groupConfigs: [], proxyProfiles: [] })[0].sshInputCompatibility, true);
 });

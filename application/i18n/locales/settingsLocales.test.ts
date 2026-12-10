@@ -29,6 +29,16 @@ const ALL_SETTINGS_LOCALES = [
   ...LOCALIZED_SETTINGS_LOCALES,
 ];
 
+test("Host selection disclosure describes later permission-controlled actions without promising another confirmation", () => {
+  const permissionWords: Record<string, RegExp> = { en: /permission settings/i, es: /permisos/i, ru: /разрешени/u, 'zh-CN': /权限设置/u, 'zh-TW': /權限設定/u };
+  const oldPromise = /requires a separate confirmation|requiere otra confirmación|требует отдельного подтверждения|需要单独确认|需要另外確認/iu;
+  for (const locale of ALL_SETTINGS_LOCALES) {
+    const note = locale.messages['plugins.hostActions.selectionNote'];
+    assert.match(note, permissionWords[locale.name], locale.name);
+    assert.doesNotMatch(note, oldPromise, locale.name);
+  }
+});
+
 test("localized settings include names for every default shortcut", () => {
   for (const locale of ALL_SETTINGS_LOCALES) {
     const missing = DEFAULT_KEY_BINDINGS
@@ -282,5 +292,41 @@ test("localized vault messages include interactive authentication labels", () =>
   for (const locale of LOCALIZED_SETTINGS_LOCALES) {
     const missing = keys.filter((key) => !locale.messages[key]);
     assert.deepEqual(missing, [], `${locale.name} is missing interactive authentication labels`);
+  }
+});
+
+test("localized settings include SFTP tree folder double-click labels across all locales", () => {
+  const keys = [
+    "settings.sftp.treeFolderDoubleClick",
+    "settings.sftp.treeFolderDoubleClick.desc",
+    "settings.sftp.treeFolderDoubleClick.navigate",
+    "settings.sftp.treeFolderDoubleClick.expand",
+  ];
+
+  for (const locale of ALL_SETTINGS_LOCALES) {
+    const missing = keys.filter((key) => !locale.messages[key]);
+    assert.deepEqual(missing, [], `${locale.name} is missing SFTP tree folder double-click labels`);
+    if (locale.name !== "en") {
+      for (const key of keys) {
+        assert.notEqual(locale.messages[key], en[key], `${locale.name}: ${key} should be translated`);
+      }
+    }
+  }
+});
+
+test("localized settings include autocomplete show code snippets labels across all locales", () => {
+  const keys = [
+    "settings.terminal.autocomplete.showSnippets",
+    "settings.terminal.autocomplete.showSnippets.desc",
+  ];
+
+  for (const locale of ALL_SETTINGS_LOCALES) {
+    const missing = keys.filter((key) => !locale.messages[key]);
+    assert.deepEqual(missing, [], `${locale.name} is missing autocomplete showSnippets labels`);
+    if (locale.name !== "en") {
+      for (const key of keys) {
+        assert.notEqual(locale.messages[key], en[key], `${locale.name}: ${key} should be translated`);
+      }
+    }
   }
 });

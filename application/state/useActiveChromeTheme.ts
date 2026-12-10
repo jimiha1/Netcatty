@@ -1,3 +1,7 @@
+import { pluginThemeRegistry } from '../../infrastructure/config/pluginThemeRegistry';
+import { useAppearanceChromeStore } from './appearanceChromeStore';
+import { usePluginThemeRevision } from './usePluginThemeRuntime';
+import { getSettingsChromeSnapshot, useSettingsChromeStore } from './settingsChromeStore';
 import { useLayoutEffect, useRef } from "react";
 import type { TerminalTheme } from "../../domain/models";
 import {
@@ -8,49 +12,13 @@ import { runThemeTransition } from "./themeTransition";
 import { TERMINAL_THEMES } from "../../infrastructure/config/terminalThemes";
 import { netcattyBridge } from "../../infrastructure/services/netcattyBridge";
 import {
+  adjustLightnessToken,
+  adjustSaturationToken,
+  hexToHslToken,
   neutralChromeAccentToken,
   neutralChromeForegroundToken,
   resolveReadableForegroundForHsl,
 } from "../../domain/colorContrast";
-
-function hexToHsl(hex: string): string {
-  const r = parseInt(hex.slice(1, 3), 16) / 255;
-  const g = parseInt(hex.slice(3, 5), 16) / 255;
-  const b = parseInt(hex.slice(5, 7), 16) / 255;
-  const max = Math.max(r, g, b);
-  const min = Math.min(r, g, b);
-  let h = 0;
-  let s = 0;
-  const l = (max + min) / 2;
-  if (max !== min) {
-    const d = max - min;
-    s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
-    switch (max) {
-      case r:
-        h = ((g - b) / d + (g < b ? 6 : 0)) / 6;
-        break;
-      case g:
-        h = ((b - r) / d + 2) / 6;
-        break;
-      default:
-        h = ((r - g) / d + 4) / 6;
-        break;
-    }
-  }
-  return `${Math.round(h * 3600) / 10} ${Math.round(s * 1000) / 10}% ${Math.round(l * 1000) / 10}%`;
-}
-
-function adjustLightness(hsl: string, delta: number): string {
-  const parts = hsl.split(/\s+/);
-  const nextLightness = Math.max(0, Math.min(100, parseFloat(parts[2]) + delta));
-  return `${parts[0]} ${parts[1]} ${Math.round(nextLightness * 10) / 10}%`;
-}
-
-function adjustSaturation(hsl: string, factor: number): string {
-  const parts = hsl.split(/\s+/);
-  const nextSaturation = Math.max(0, Math.min(100, parseFloat(parts[1]) * factor));
-  return `${parts[0]} ${Math.round(nextSaturation * 10) / 10}% ${parts[2]}`;
-}
 
 const CSS_VARS = [
   "background",
@@ -75,15 +43,15 @@ const CSS_VARS = [
 ] as const;
 
 function buildChromeCss(theme: TerminalTheme): string {
-  const bg = hexToHsl(theme.colors.background);
+  const bg = hexToHslToken(theme.colors.background);
   const isDark = theme.type === "dark";
-  const fg = neutralChromeForegroundToken(hexToHsl(theme.colors.foreground), isDark);
-  const cursor = neutralChromeAccentToken(hexToHsl(theme.colors.cursor), isDark);
-  const card = adjustLightness(bg, isDark ? 4 : -3);
-  const secondary = adjustLightness(bg, isDark ? 6 : -5);
-  const muted = adjustLightness(bg, isDark ? 10 : -8);
-  const mutedFg = adjustSaturation(adjustLightness(fg, isDark ? -20 : 20), 0.5);
-  const border = adjustLightness(bg, isDark ? 12 : -10);
+  const fg = neutralChromeForegroundToken(hexToHslToken(theme.colors.foreground), isDark);
+  const cursor = neutralChromeAccentToken(hexToHslToken(theme.colors.cursor), isDark);
+  const card = adjustLightnessToken(bg, isDark ? 4 : -3);
+  const secondary = adjustLightnessToken(bg, isDark ? 6 : -5);
+  const muted = adjustLightnessToken(bg, isDark ? 10 : -8);
+  const mutedFg = adjustSaturationToken(adjustLightnessToken(fg, isDark ? -20 : 20), 0.5);
+  const border = adjustLightnessToken(bg, isDark ? 12 : -10);
   const primaryFg = resolveReadableForegroundForHsl(cursor);
 
   const values = [
@@ -238,9 +206,11 @@ function applyActiveChromeTheme(theme: TerminalTheme) {
 }
 
 function refreshActiveChromeThemeSurfaces(theme: TerminalTheme) {
-  const targetClass = theme.type === "dark" ? "dark" : "light";
   if (typeof window !== "undefined") {
-    netcattyBridge.get()?.setTheme?.(targetClass);
+    // Preserve OS preference events instead of locking nativeTheme to the chrome type.
+    const targetClass = theme.type === "dark" ? "dark" : "light";
+    const themeSource = getSettingsChromeSnapshot().theme === "system" ? "system" : targetClass;
+    netcattyBridge.get()?.setTheme?.(themeSource);
     netcattyBridge.get()?.setBackgroundColor?.(theme.colors.background);
   }
   applyTopTabsChromeThemeVars(theme);
@@ -249,10 +219,11 @@ function refreshActiveChromeThemeSurfaces(theme: TerminalTheme) {
 export function syncActiveChromeTheme(
   activeTheme: TerminalTheme | null,
   applyAppTheme: () => void,
+  { refreshSurfaces = false }: { refreshSurfaces?: boolean } = {},
 ): void {
   const nextFingerprint = activeTheme ? themeFingerprint(activeTheme) : null;
   const appliedFingerprint = getAppliedChromeFingerprint();
-  if (nextFingerprint === appliedFingerprint) {
+  if (nextFingerprint === appliedFingerprint && !(activeTheme && refreshSurfaces)) {
     return;
   }
 
@@ -275,12 +246,61 @@ export function useActiveChromeTheme({
   activeTheme: TerminalTheme | null;
   applyAppTheme: () => void;
 }) {
+  const pluginThemeRevision = usePluginThemeRevision();
+  const { theme, resolvedTheme, lightUiThemeId, darkUiThemeId } = useSettingsChromeStore();
+  const { accentMode, customAccent } = useAppearanceChromeStore();
+  const effectiveTheme = pluginThemeRegistry.isActive(resolvedTheme) ? null : activeTheme;
   const applyAppThemeRef = useRef(applyAppTheme);
   applyAppThemeRef.current = applyAppTheme;
+  const prevSurfaceTriggersRef = useRef({
+    theme,
+    resolvedTheme,
+    lightUiThemeId,
+    darkUiThemeId,
+    accentMode,
+    customAccent,
+    pluginThemeRevision,
+    applyAppTheme,
+  });
 
   useLayoutEffect(() => {
-    syncActiveChromeTheme(activeTheme, applyAppTheme);
-  }, [activeTheme, applyAppTheme]);
+    const prev = prevSurfaceTriggersRef.current;
+    const refreshSurfaces =
+      prev.theme !== theme ||
+      prev.resolvedTheme !== resolvedTheme ||
+      prev.lightUiThemeId !== lightUiThemeId ||
+      prev.darkUiThemeId !== darkUiThemeId ||
+      prev.accentMode !== accentMode ||
+      prev.customAccent !== customAccent ||
+      prev.pluginThemeRevision !== pluginThemeRevision ||
+      prev.applyAppTheme !== applyAppTheme;
+    prevSurfaceTriggersRef.current = {
+      theme,
+      resolvedTheme,
+      lightUiThemeId,
+      darkUiThemeId,
+      accentMode,
+      customAccent,
+      pluginThemeRevision,
+      applyAppTheme,
+    };
+
+    // Settings or plugin themes may have just applied the app theme over a fixed
+    // terminal theme. Reassert its visual surfaces only when one of those
+    // surface-refresh triggers changed; same-theme tab switches retain the
+    // default fingerprint fast path.
+    syncActiveChromeTheme(effectiveTheme, applyAppTheme, { refreshSurfaces });
+  }, [
+    effectiveTheme,
+    applyAppTheme,
+    pluginThemeRevision,
+    theme,
+    resolvedTheme,
+    lightUiThemeId,
+    darkUiThemeId,
+    accentMode,
+    customAccent,
+  ]);
 
   useLayoutEffect(() => {
     return () => {

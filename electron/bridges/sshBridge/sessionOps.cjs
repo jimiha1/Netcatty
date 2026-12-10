@@ -1,5 +1,5 @@
 /* eslint-disable no-undef */
-const { DISK_IO_ASSIGNMENT, parseDiskIo, diskIoRates } = require("./monitorDiskIo.cjs");
+const { DISK_IO_ASSIGNMENT, PARTITION_IO_ASSIGNMENT, parseDiskIo, diskIoRates, withPartitionIo } = require("./monitorDiskIo.cjs");
 const { sampleSharedStats } = require("./sharedStats.cjs");
 const { GPU_ASSIGNMENT, parseGpuStats, withCachedMonitorGpu, cacheFullGpuStats, startMonitorGpuProbe } = require("./monitorGpuStats.cjs");
 const { executeBoundedSshCommand } = require("../boundedSshExec.cjs");
@@ -142,6 +142,7 @@ function createSessionOpsApi(ctx) {
       return {
         success: true,
         remoteSshVersion: session.remoteSshVersion || '',
+        singleChannelSsh: session.singleChannelSsh === true,
       };
     }
     
@@ -636,8 +637,9 @@ function createSessionOpsApi(ctx) {
     # in stat), i.e. the shell the user is actually typing in. Walking the whole
     # subtree (rather than only direct shell children) lets us follow through
     # non-shell foreground parents like su / sudo, so we read the cwd of the
-    # su'd / sudo'd shell instead of stopping at the login shell (#1065). Falls
-    # back to the login shell when no foreground shell is found.
+    # su'd / sudo'd shell instead of stopping at the login shell (#1065). Prints
+    # nothing when no foreground shell is found; the caller decides whether
+    # ALLOW_LOGIN_FALLBACK permits falling back to the login shell.
     find_active_shell() {
       ps -e -o pid= -o ppid= -o stat= -o comm= 2>/dev/null | awk -v start="$1" '
         { pp[$1]=$2; st[$1]=$3; cm[$1]=$4; ord[NR]=$1 }
@@ -652,7 +654,7 @@ function createSessionOpsApi(ctx) {
             d=depth(p); if (d < 0) continue;
             if (d > best) { best=d; bp=p }
           }
-          print (bp != "" ? bp : start)
+          if (bp != "") print bp
         }
       '
     }
@@ -724,8 +726,11 @@ function createSessionOpsApi(ctx) {
     if [ -n "$login" ]; then
       printf 'NETCATTY_LOGIN_PID=%s\\n' "$login" >&2
       pid=$(find_active_shell "$login")
-      [ -n "$pid" ] || pid="$login"
-      cwd=$(read_shell_cwd "$pid")
+      if [ -z "$pid" ] && [ "$ALLOW_LOGIN_FALLBACK" = "1" ]; then
+        pid="$login"
+      fi
+      cwd=""
+      [ -n "$pid" ] && cwd=$(read_shell_cwd "$pid")
       # The active shell's cwd is only readable for same-uid processes (ptrace
       # perms on /proc, lsof permissions on macOS/BSD), so this unprivileged
       # exec channel cannot read a su'd / sudo'd shell owned by another user.
@@ -1329,8 +1334,9 @@ function createSessionOpsApi(ctx) {
         // macOS is skipped: powermetrics needs root, which stats must not.
         GPU_ASSIGNMENT,
         DISK_IO_ASSIGNMENT,
+        PARTITION_IO_ASSIGNMENT,
         // Output all stats (using CPURAW and PERCORERAW instead of CPU and PERCORE)
-        `echo "CPURAW:$cpuraw|CORES:$cores|PERCORERAW:$percoreraw|MEMINFO:$meminfo|PROCS:$procs|NET:$net|GPU:$gpustat|DISKIO:$diskio|HOST:$hostname_value|OS:$osname|KERNEL:$kernel|UPTIME:$uptime|LOAD:$loadavg"`
+        `echo "CPURAW:$cpuraw|CORES:$cores|PERCORERAW:$percoreraw|MEMINFO:$meminfo|PROCS:$procs|NET:$net|GPU:$gpustat|DISKIO:$diskio|PARTITIONIO:$partitionio|DISKMOUNTS:$diskmounts|HOST:$hostname_value|OS:$osname|KERNEL:$kernel|UPTIME:$uptime|LOAD:$loadavg"`
       ].filter(command => !session._monitorStats || (!command.startsWith('procs=') && !command.startsWith('gpustat='))).join('; ');
 
       // Client-side run bound shared by the stats and disk probes; the remote
@@ -1460,6 +1466,8 @@ function createSessionOpsApi(ctx) {
             let topProcesses = [];  // Array of { pid, memPercent, command }
             let disks = [];  // Array of { mountPoint, used, total, percent }
             let diskIo = null;
+            let partitionIo = null;
+            let diskMounts = "";
             let networkInterfaces = [];  // Array of { name, rxBytes, txBytes }
             let hostname = "";
             let osName = "";
@@ -1476,6 +1484,10 @@ function createSessionOpsApi(ctx) {
                 // macOS: command reports normalized CPU% directly (no delta needed)
                 const val = parseFloat(part.substring(4).trim());
                 if (!isNaN(val)) cpuDirect = Math.min(100, Math.max(0, Math.round(val)));
+              } else if (part.startsWith('PARTITIONIO:')) {
+                partitionIo = parseDiskIo(part.substring(12));
+              } else if (part.startsWith('DISKMOUNTS:')) {
+                diskMounts = part.substring(11);
               } else if (part.startsWith('DISKIO:')) {
                 diskIo = parseDiskIo(part.substring(7));
               } else if (part.startsWith('CPURAW:')) {
@@ -1626,6 +1638,8 @@ function createSessionOpsApi(ctx) {
     
             const diskRates = diskIoRates(diskIo, session.prevDiskIo);
             session.prevDiskIo = diskIo;
+            disks = withPartitionIo(disks, diskMounts, partitionIo, session.prevPartitionIo);
+            session.prevPartitionIo = partitionIo;
 
             // Calculate network speed based on previous reading
             const now = Date.now();
